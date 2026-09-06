@@ -32,15 +32,28 @@ pub struct InvalidListMatcherError {
     list: String,
 }
 
+/// Marker in the `field_to_slot_idx` table of an [`ExecutionContext`] for a
+/// field that has not been assigned a slot yet.
+const NO_SLOT: u16 = u16::MAX;
+
 /// An execution context stores an associated [`struct@crate::Scheme`] and a
 /// set of runtime values to execute [`crate::Filter`] against.
 ///
 /// It acts as a map in terms of public API, but provides a constant-time
 /// index-based access to values for a filter during execution.
-#[derive(Debug, PartialEq)]
+///
+/// Values live in a compact slot array that only holds the fields which were
+/// actually set, and a per-field table maps every scheme field to its slot.
+/// This keeps the size of a context proportional to the number of fields in
+/// use rather than to the size of the scheme.
+#[derive(Debug)]
 pub struct ExecutionContext<'e, U = ()> {
     scheme: &'e Scheme,
-    values: Vec<Option<LhsValue<'e>>>,
+    /// Index into `slots` for each scheme field, keyed by [`Field::index`],
+    /// or [`NO_SLOT`] if the field was never set.
+    field_to_slot_idx: Box<[u16]>,
+    /// Values of the fields that were set, in the order they were first set.
+    slots: Vec<Option<LhsValue<'e>>>,
     list_matchers: Vec<Box<dyn ListMatcher>>,
     user_data: U,
 }
@@ -59,10 +72,31 @@ impl<'e, U> ExecutionContext<'e, U> {
     /// Creates an execution context associated with a given scheme.
     ///
     /// This scheme will be used for resolving any field names and indices.
+    /// Storage for every field of the scheme is reserved up front, so setting
+    /// values never allocates.
     pub fn new_with<'s: 'e>(scheme: &'s Scheme, f: impl FnOnce() -> U) -> Self {
+        Self::new_with_capacity(scheme, scheme.field_count(), f)
+    }
+
+    /// Creates an execution context associated with a given scheme, with
+    /// storage reserved for `field_capacity` field values.
+    ///
+    /// Callers that only ever set a small subset of the scheme's fields can
+    /// pass that subset's size to keep the context small. Setting more
+    /// distinct fields than reserved still works, but grows the storage.
+    pub fn new_with_capacity<'s: 'e>(
+        scheme: &'s Scheme,
+        field_capacity: usize,
+        f: impl FnOnce() -> U,
+    ) -> Self {
+        assert!(
+            scheme.field_count() < usize::from(NO_SLOT),
+            "scheme has too many fields for the slot table"
+        );
         ExecutionContext {
             scheme,
-            values: vec![None; scheme.field_count()],
+            field_to_slot_idx: vec![NO_SLOT; scheme.field_count()].into_boxed_slice(),
+            slots: Vec::with_capacity(field_capacity),
             list_matchers: scheme
                 .lists()
                 .map(|list| list.definition().new_matcher())
@@ -91,7 +125,15 @@ impl<'e, U> ExecutionContext<'e, U> {
         let value_type = value.get_type();
 
         if field_type == value_type {
-            Ok(self.values[field.index()].replace(value))
+            Ok(match self.slot_idx(field) {
+                Some(slot) => self.slots[slot].replace(value),
+                None => {
+                    // `slots` never outgrows the scheme, so the index fits in a u16.
+                    self.field_to_slot_idx[field.index()] = self.slots.len() as u16;
+                    self.slots.push(Some(value));
+                    None
+                }
+            })
         } else {
             Err(SetFieldValueError::TypeMismatchError(TypeMismatchError {
                 expected: field_type.into(),
@@ -106,7 +148,9 @@ impl<'e, U> ExecutionContext<'e, U> {
             return Err(SetFieldValueError::SchemeMismatchError(SchemeMismatchError));
         }
 
-        self.values[field.index()] = None;
+        if let Some(slot) = self.slot_idx(field) {
+            self.slots[slot] = None;
+        }
         Ok(())
     }
 
@@ -114,7 +158,17 @@ impl<'e, U> ExecutionContext<'e, U> {
     pub fn get_field_value(&self, field: Field<'_>) -> Option<&LhsValue<'e>> {
         assert!(self.scheme() == field.scheme());
 
-        self.values[field.index()].as_ref()
+        self.slot_idx(field)
+            .and_then(|slot| self.slots[slot].as_ref())
+    }
+
+    /// Returns the slot assigned to `field`, if the field was ever set.
+    #[inline]
+    fn slot_idx(&self, field: Field<'_>) -> Option<usize> {
+        match self.field_to_slot_idx[field.index()] {
+            NO_SLOT => None,
+            slot => Some(usize::from(slot)),
+        }
     }
 
     #[inline]
@@ -157,7 +211,8 @@ impl<'e, U> ExecutionContext<'e, U> {
     pub fn take_with<T>(self, default: impl Fn(U) -> T) -> ExecutionContext<'e, T> {
         ExecutionContext {
             scheme: self.scheme,
-            values: self.values,
+            field_to_slot_idx: self.field_to_slot_idx,
+            slots: self.slots,
             list_matchers: self.list_matchers,
             user_data: default(self.user_data),
         }
@@ -179,10 +234,25 @@ impl<'e, U> ExecutionContext<'e, U> {
     /// while retaining the allocated memory.
     #[inline]
     pub fn clear(&mut self) {
-        self.values.iter_mut().for_each(|value| *value = None);
+        self.slots.clear();
+        self.field_to_slot_idx.fill(NO_SLOT);
         self.list_matchers
             .iter_mut()
             .for_each(|list_matcher| list_matcher.clear());
+    }
+}
+
+impl<U: PartialEq> PartialEq for ExecutionContext<'_, U> {
+    fn eq(&self, other: &Self) -> bool {
+        // Compare field by field: two contexts holding the same values may
+        // have assigned their slots in a different order.
+        self.scheme == other.scheme
+            && self
+                .scheme
+                .fields()
+                .all(|field| self.get_field_value(field) == other.get_field_value(field))
+            && self.list_matchers == other.list_matchers
+            && self.user_data == other.user_data
     }
 }
 
@@ -200,12 +270,14 @@ where
 {
     fn new(old: &'a mut ExecutionContext<'e, U>, user_data: T) -> Self {
         let scheme = old.scheme();
-        let values = core::mem::take(&mut old.values);
+        let field_to_slot_idx = core::mem::take(&mut old.field_to_slot_idx);
+        let slots = core::mem::take(&mut old.slots);
         let list_matchers = core::mem::take(&mut old.list_matchers);
 
         let new = ExecutionContext {
             scheme,
-            values,
+            field_to_slot_idx,
+            slots,
             list_matchers,
             user_data,
         };
@@ -231,19 +303,17 @@ impl<U, T> core::ops::DerefMut for ExecutionContextGuard<'_, '_, '_, U, T> {
 impl<U, T> Drop for ExecutionContextGuard<'_, '_, '_, U, T> {
     fn drop(&mut self) {
         // take new values
-        let mut vec = core::mem::take(&mut self.new.values);
-        let len = vec.len();
+        let mut slots = core::mem::take(&mut self.new.slots);
 
         // clear all the actual data (in order to preserve the backing storage without encountering
         // lifetime issues)
-        vec.clear();
-        let mut converted: Vec<_> = vec.into_iter().map(|_| unreachable!()).collect();
+        slots.clear();
+        let converted: Vec<_> = slots.into_iter().map(|_| unreachable!()).collect();
+        self.old.slots = converted;
 
-        // fill default values
-        for _ in 0..len {
-            converted.push(None);
-        }
-        self.old.values = converted;
+        // every slot is free again, so no field may point at one
+        self.old.field_to_slot_idx = core::mem::take(&mut self.new.field_to_slot_idx);
+        self.old.field_to_slot_idx.fill(NO_SLOT);
 
         self.old.list_matchers = core::mem::take(&mut self.new.list_matchers);
     }
@@ -329,9 +399,9 @@ impl<'e, U> Serialize for ExecutionContext<'e, U> {
     where
         S: Serializer,
     {
-        let mut map = serializer.serialize_map(Some(self.values.len()))?;
+        let mut map = serializer.serialize_map(Some(self.slots.len()))?;
         for field in self.scheme().fields() {
-            if let Some(Some(value)) = self.values.get(field.index()) {
+            if let Some(value) = self.get_field_value(field) {
                 map.serialize_entry(field.name(), value)?;
             }
         }
@@ -616,6 +686,90 @@ fn test_clear() {
 }
 
 #[test]
+fn test_field_capacity() {
+    use crate::types::Type;
+
+    let mut scheme = Scheme::new();
+    scheme.add_field("a", Type::Int).unwrap();
+    scheme.add_field("b", Type::Int).unwrap();
+    scheme.add_field("c", Type::Int).unwrap();
+
+    let a = scheme.get_field("a").unwrap();
+    let b = scheme.get_field("b").unwrap();
+    let c = scheme.get_field("c").unwrap();
+
+    // Only two of the three fields get set, so two slots are enough.
+    let mut ctx = ExecutionContext::<'_, ()>::new_with_capacity(&scheme, 2, || ());
+    let capacity = ctx.slots.capacity();
+
+    assert_eq!(ctx.set_field_value(c, 3), Ok(None));
+    assert_eq!(ctx.set_field_value(a, 1), Ok(None));
+    assert_eq!(ctx.set_field_value(a, 11), Ok(Some(LhsValue::Int(1))));
+    assert_eq!(ctx.slots.capacity(), capacity);
+
+    assert_eq!(ctx.get_field_value(a), Some(&LhsValue::Int(11)));
+    assert_eq!(ctx.get_field_value(b), None);
+    assert_eq!(ctx.get_field_value(c), Some(&LhsValue::Int(3)));
+
+    // A third distinct field grows the storage instead of failing.
+    assert_eq!(ctx.set_field_value(b, 2), Ok(None));
+    assert_eq!(ctx.get_field_value(b), Some(&LhsValue::Int(2)));
+    assert_eq!(ctx.slots.len(), 3);
+
+    // Clearing one field keeps its slot, clearing the context frees them all.
+    ctx.clear_field_value(a).unwrap();
+    assert_eq!(ctx.get_field_value(a), None);
+    assert_eq!(ctx.set_field_value(a, 111), Ok(None));
+    assert_eq!(ctx.slots.len(), 3);
+
+    ctx.clear();
+    assert_eq!(ctx.slots.len(), 0);
+    assert_eq!(ctx.get_field_value(a), None);
+    assert_eq!(ctx.get_field_value(c), None);
+}
+
+#[test]
+fn test_borrow_with_resets_slots() {
+    use crate::types::Type;
+
+    let mut scheme = Scheme::new();
+    scheme.add_field("a", Type::Int).unwrap();
+    scheme.add_field("b", Type::Int).unwrap();
+    scheme.add_field("c", Type::Int).unwrap();
+
+    let a = scheme.get_field("a").unwrap();
+    let b = scheme.get_field("b").unwrap();
+    let c = scheme.get_field("c").unwrap();
+
+    let mut ctx = ExecutionContext::<'_, ()>::new(&scheme);
+    assert_eq!(ctx.set_field_value(b, 2), Ok(None));
+
+    {
+        // The borrowed context sees the outer values and can add its own.
+        let mut ctx = ctx.borrow_with(());
+        assert_eq!(ctx.get_field_value(b), Some(&LhsValue::Int(2)));
+        assert_eq!(ctx.set_field_value(c, 3), Ok(None));
+        assert_eq!(ctx.set_field_value(a, 1), Ok(None));
+        assert_eq!(ctx.slots.len(), 3);
+    }
+
+    // Dropping the guard frees every slot and every field-to-slot mapping,
+    // so the outer context is empty and every field starts a fresh slot.
+    assert_eq!(ctx.slots.len(), 0);
+    assert!(ctx.field_to_slot_idx.iter().all(|&slot| slot == NO_SLOT));
+    assert_eq!(ctx.get_field_value(a), None);
+    assert_eq!(ctx.get_field_value(b), None);
+    assert_eq!(ctx.get_field_value(c), None);
+
+    assert_eq!(ctx.set_field_value(c, 30), Ok(None));
+    assert_eq!(ctx.set_field_value(a, 10), Ok(None));
+    assert_eq!(ctx.get_field_value(a), Some(&LhsValue::Int(10)));
+    assert_eq!(ctx.get_field_value(b), None);
+    assert_eq!(ctx.get_field_value(c), Some(&LhsValue::Int(30)));
+    assert_eq!(ctx.slots.len(), 2);
+}
+
+#[test]
 fn test_context_reuse() {
     use crate::types::Type;
 
@@ -625,13 +779,13 @@ fn test_context_reuse() {
     let bytes_field = scheme.get_field("bytes").unwrap();
 
     let mut ctx = ExecutionContext::<'_, ()>::new(&scheme);
-    let vec_addr = ctx.values.as_ptr();
+    let vec_addr = ctx.slots.as_ptr();
 
     {
         let bla = "example.org".to_string();
         {
             let mut ctx = ctx.borrow_with(());
-            assert_eq!(ctx.values.as_ptr(), vec_addr);
+            assert_eq!(ctx.slots.as_ptr(), vec_addr);
 
             assert_eq!(
                 ctx.set_field_value(bytes_field, bla.as_str().as_bytes()),
@@ -645,7 +799,7 @@ fn test_context_reuse() {
         let bla = "anotherone.org".to_string();
         {
             let mut ctx = ctx.borrow_with(());
-            assert_eq!(ctx.values.as_ptr(), vec_addr);
+            assert_eq!(ctx.slots.as_ptr(), vec_addr);
 
             assert_eq!(
                 ctx.set_field_value(bytes_field, bla.as_str().as_bytes()),
@@ -656,7 +810,7 @@ fn test_context_reuse() {
                 Some(&LhsValue::Bytes(bla.as_bytes().into()))
             );
         }
-        assert_eq!(ctx.values.as_ptr(), vec_addr);
+        assert_eq!(ctx.slots.as_ptr(), vec_addr);
         assert_eq!(ctx.get_field_value(bytes_field), None);
     }
 }
