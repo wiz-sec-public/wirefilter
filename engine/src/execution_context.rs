@@ -240,9 +240,7 @@ impl<U, T> Drop for ExecutionContextGuard<'_, '_, '_, U, T> {
         let mut converted: Vec<_> = vec.into_iter().map(|_| unreachable!()).collect();
 
         // fill default values
-        for _ in 0..len {
-            converted.push(None);
-        }
+        converted.resize_with(len, || None);
         self.old.values = converted;
 
         self.old.list_matchers = core::mem::take(&mut self.new.list_matchers);
